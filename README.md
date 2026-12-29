@@ -37,9 +37,51 @@ Task.startPolling({
 currentTime = new Date(currentTime.valueOf() + 60_000);
 ```
 
+## Scheduling on Startup
+
+`Task.registerHandler()` only registers a function. `Task.startPolling()` immediately
+checks for pending tasks with a registered handler and `scheduledAt <= now`.
+Even a task scheduled months ago can run if it has no `schedulingTimeoutAt`.
+`Task.schedule()` sets this deadline to 10 minutes after `scheduledAt` by default.
+A direct `findOneAndUpdate()` does not set a deadline automatically.
+After the deadline, polling marks the task as `scheduling_timed_out` and skips
+the handler.
+
+When scheduling on each startup, filtering by `{ name, status: 'pending' }`
+can create a new copy of a completed task or move its next repeat back into
+the past. Instead, match the name and exact date regardless of status, and
+use `$setOnInsert` to leave an existing occurrence alone. For example, one
+worker can schedule this year's and next year's reminders on startup.
+
+```javascript
+function scheduleReminder(year) {
+  // Use the same instant on every worker, September 21 at 19:00 UTC.
+  const scheduledAt = new Date(Date.UTC(year, 8, 21, 19));
+  const schedulingTimeoutAt = new Date(scheduledAt.valueOf() + 10 * 60 * 1000);
+  return Task.findOneAndUpdate(
+    { name: 'september', scheduledAt },
+    { $setOnInsert: { status: 'pending', schedulingTimeoutAt } },
+    { upsert: true }
+  );
+}
+
+Task.registerHandler('september', function() {
+  console.log('Happy September 21!');
+});
+
+const year = new Date().getUTCFullYear();
+await scheduleReminder(year);
+await scheduleReminder(year + 1);
+Task.startPolling();
+```
+
+Call `scheduleReminder()` for each additional year. Using UTC calendar dates
+avoids drift across time zones and leap years. For a fixed interval, put
+`repeatAfterMS` in `$setOnInsert` and reuse the original `scheduledAt` on restart.
+
 ## Params
 
-The 2nd param to `Task.schedule()` is an object that this framework will call the handler function with.
+The 3rd parameter to `Task.schedule()` is the object passed to the handler.
 
 ```javascript
 Task.registerHandler('sayHello', function sayHello(params) {
@@ -56,8 +98,8 @@ await Task.schedule(
 
 ## Repeating Tasks
 
-The 3rd param to `Task.schedule()` is called `repeatAfterMS`.
-If `repeatAfterMS` is set, this framework will immediately reschedule the task to run after `repeatAfterMS` once the original task is done.
+The 4th parameter to `Task.schedule()` can be a fixed interval in milliseconds, `repeatAfterMS`.
+The next task is scheduled for the original `scheduledAt` plus `repeatAfterMS`.
 
 ```javascript
 Task.registerHandler('sayHello', function sayHello(params) {
