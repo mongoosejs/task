@@ -62,6 +62,50 @@ describe('Task', function() {
     assert.strictEqual(task.result, 42);
   });
 
+  it('runs overdue tasks without a scheduling deadline but skips expired tasks', async function() {
+    const scheduledAt = new Date(time.now().valueOf() - 11 * 60 * 1000);
+    const handler = sinon.spy();
+    Task.registerHandler('overdue', handler);
+
+    const overdue = await Task.findOneAndUpdate(
+      { name: 'overdue', scheduledAt },
+      { $setOnInsert: { status: 'pending' } },
+      { upsert: true, returnDocument: 'after' }
+    );
+    const expired = await Task.schedule('overdue', scheduledAt);
+
+    await Task.poll();
+
+    assert.strictEqual(handler.callCount, 1);
+    assert.strictEqual((await Task.findById(overdue._id)).status, 'succeeded');
+    assert.strictEqual((await Task.findById(expired._id)).status, 'scheduling_timed_out');
+  });
+
+  it('preserves the next repeat when upserting the same occurrence on restart', async function() {
+    const scheduledAt = time.now();
+    const repeatAfterMS = 60 * 60 * 1000;
+    const handler = sinon.spy();
+    Task.registerHandler('onRestart', handler);
+
+    const scheduleOnce = () => Task.findOneAndUpdate(
+      { name: 'onRestart', scheduledAt },
+      { $setOnInsert: { status: 'pending', repeatAfterMS } },
+      { upsert: true, returnDocument: 'after' }
+    );
+    const task = await scheduleOnce();
+    await Task.poll();
+
+    const existing = await scheduleOnce();
+    assert.ok(existing._id.equals(task._id));
+    assert.strictEqual(existing.status, 'succeeded');
+    await Task.poll();
+
+    assert.strictEqual(handler.callCount, 1);
+    const pending = await Task.find({ name: 'onRestart', status: 'pending' });
+    assert.strictEqual(pending.length, 1);
+    assert.strictEqual(pending[0].scheduledAt.valueOf(), scheduledAt.valueOf() + repeatAfterMS);
+  });
+
   it('handles repeatAfterMS', async function() {
     let resolve;
     let reject;
